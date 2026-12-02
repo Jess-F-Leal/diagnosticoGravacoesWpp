@@ -1,0 +1,309 @@
+function verificarGravacoesParaWpp() {
+  // 1. Horário de expediente (segunda a sexta, das 08h às 19h)
+  var dataAtual = new Date();
+  var hora = dataAtual.getHours();
+  var diaSemana = dataAtual.getDay(); // 0 = Domingo, 6 = Sábado
+  if (hora < 8 || hora > 19 || diaSemana === 0 || diaSemana === 6) {
+    Logger.log("Fora do horário de expediente. Verificação de gravações pausada.");
+    return;
+  }
+
+  var lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    Logger.log("⏳ Outro processo está usando a fila agora. Tentará na próxima execução.");
+    return;
+  }
+
+  try {
+    var props = PropertiesService.getScriptProperties();
+    var gravacoesEnviadas = JSON.parse(props.getProperty("GRAVACOES_ENVIADAS_WPP") || "[]");
+    var filaAtual = JSON.parse(props.getProperty("FILA_CONFIRMACOES_WPP") || "[]");
+
+    // 2. Busca vídeos dos últimos 4 dias (cobre o fim de semana até a próxima janela útil)
+    var quatroDiasAtras = new Date();
+    quatroDiasAtras.setDate(quatroDiasAtras.getDate() - 4);
+    var dataFormatada = quatroDiasAtras.toISOString().split("T")[0];
+    var queryVideosRecentes = "mimeType contains 'video/' and modifiedDate > '" + dataFormatada + "' and trashed = false";
+
+    var candidatosMap = {};
+    var idPastaPessoal = (typeof CONFIG_USUARIO !== "undefined" && CONFIG_USUARIO.idPastaGravacoes)
+      ? CONFIG_USUARIO.idPastaGravacoes.trim()
+      : "";
+    var analista = (typeof CONFIG_USUARIO !== "undefined" && CONFIG_USUARIO.nomeAnalista)
+      ? CONFIG_USUARIO.nomeAnalista.replace(/'/g, "\\'")
+      : "";
+
+    // Fonte A: Pasta específica configurada no objeto de configuração
+    if (idPastaPessoal) {
+      try {
+        var pastaEsp = DriveApp.getFolderById(idPastaPessoal);
+        var arqEsp = pastaEsp.searchFiles(queryVideosRecentes);
+        while (arqEsp.hasNext()) {
+          var f1 = arqEsp.next();
+          candidatosMap[f1.getId()] = f1;
+        }
+      } catch (e) {
+        Logger.log("⚠️ Erro ao ler pasta configurada: " + e.message);
+      }
+    }
+
+    // Fonte B: Vídeos criados pelo usuário no Drive
+    var queryProprios = "mimeType contains 'video/' and 'me' in owners and modifiedDate > '" + dataFormatada + "' and trashed = false";
+    var arqProprios = DriveApp.searchFiles(queryProprios);
+    while (arqProprios.hasNext()) {
+      var f2 = arqProprios.next();
+      candidatosMap[f2.getId()] = f2;
+    }
+
+    // Fonte C: Vídeos renomeados com o nome configurado no Drive
+    if (analista) {
+      var queryAnalista = "mimeType contains 'video/' and title contains '" + analista + "' and modifiedDate > '" + dataFormatada + "' and trashed = false";
+      var arqAnalista = DriveApp.searchFiles(queryAnalista);
+      while (arqAnalista.hasNext()) {
+        var f3 = arqAnalista.next();
+        candidatosMap[f3.getId()] = f3;
+      }
+    }
+
+    var enviosPendentes = [];
+
+    for (var id in candidatosMap) {
+      if (!candidatosMap.hasOwnProperty(id)) continue;
+      if (gravacoesEnviadas.indexOf(id) !== -1) continue;
+
+      var arquivo = candidatosMap[id];
+      var tituloBruto = arquivo.getName();
+      var dataCriacao = arquivo.getDateCreated();
+
+      var nomeLimpo = (typeof limparTituloParaCliente === "function")
+        ? limparTituloParaCliente(tituloBruto)
+        : extrairClienteDaGravacao(tituloBruto);
+
+      // Se o arquivo ainda estiver com código padrão de reunião, tenta identificar o cliente pela Agenda
+      if (ehNomeGenericoMeet(nomeLimpo)) {
+        var matchAgenda = descobrirClientePelaAgenda(dataCriacao, tituloBruto);
+        if (matchAgenda.ignorar) {
+          gravacoesEnviadas.push(id);
+          continue;
+        }
+        nomeLimpo = matchAgenda.cliente || "";
+      }
+
+      var nomeGrupo = (typeof resolverNomeGrupoWpp === "function")
+        ? resolverNomeGrupoWpp(nomeLimpo)
+        : nomeLimpo;
+
+      if (!nomeGrupo || ehNomeGenericoMeet(nomeGrupo)) {
+        Logger.log("⚠️ Vídeo sem cliente identificado ainda (" + tituloBruto + "). Aguardando.");
+        continue;
+      }
+
+      var link = arquivo.getUrl();
+
+      var mensagem = "Olá! Tudo bem? 😊\n\n" +
+                     "Conforme combinado, estou enviando abaixo a gravação da nossa reunião para que você possa revisar as informações sempre que precisar.\n\n" +
+                     "🔗 Link da gravação: " + link + "\n\n" +
+                     "Qualquer dúvida, fique à vontade para me chamar. Ficarei feliz em ajudar! 😁";
+
+      var idFila = "grav_" + id;
+      var jaNaFila = filaAtual.some(function(item) { return item.id === idFila; });
+
+      if (!jaNaFila) {
+        enviosPendentes.push({
+          id: idFila,
+          tipo: "GRAVACAO",
+          empresa: nomeGrupo,
+          nomeContato: "",
+          telefone: "",
+          mensagem: mensagem
+        });
+      }
+
+      gravacoesEnviadas.push(id);
+    }
+
+    if (enviosPendentes.length > 0) {
+      for (var i = 0; i < enviosPendentes.length; i++) {
+        filaAtual.push(enviosPendentes[i]);
+      }
+
+      if (gravacoesEnviadas.length > 200) {
+        gravacoesEnviadas = gravacoesEnviadas.slice(-200);
+      }
+
+      props.setProperty("FILA_CONFIRMACOES_WPP", JSON.stringify(filaAtual));
+      props.setProperty("GRAVACOES_ENVIADAS_WPP", JSON.stringify(gravacoesEnviadas));
+
+      Logger.log("✅ " + enviosPendentes.length + " gravação(ões) enviada(s) para a fila do WhatsApp!");
+    } else {
+      Logger.log("Nenhuma gravação nova pendente de envio.");
+    }
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+function ehNomeGenericoMeet(nome) {
+  var limpo = (nome || "").trim();
+  if (!limpo || limpo.length < 2) return true;
+  if (/^[a-z]{3}-[a-z]{4}-[a-z]{3}$/i.test(limpo)) return true;
+  if (/^(meet|recording|grava[cç][aã]o|video|v[ií]deo|sem\s*t[ií]tulo)$/i.test(limpo)) return true;
+  return false;
+}
+
+function descobrirClientePelaAgenda(dataCriacao, tituloBruto) {
+  var resultado = { cliente: "", ignorar: false };
+  if (!dataCriacao) return resultado;
+
+  var idAgenda = (typeof CONFIG_USUARIO !== "undefined" && CONFIG_USUARIO.idAgenda)
+    ? CONFIG_USUARIO.idAgenda
+    : "primary";
+  var calendario = (idAgenda === "primary")
+    ? CalendarApp.getDefaultCalendar()
+    : CalendarApp.getCalendarById(idAgenda);
+
+  if (!calendario) return resultado;
+
+  var janelaInicio = new Date(dataCriacao.getTime() - 2 * 60 * 60 * 1000);
+  var janelaFim = new Date(dataCriacao.getTime() + 2 * 60 * 60 * 1000);
+  var eventos = calendario.getEvents(janelaInicio, janelaFim);
+
+  var codigoMeetArquivo = "";
+  var matchCodigo = (tituloBruto || "").match(/([a-z]{3}-[a-z]{4}-[a-z]{3})/i);
+  if (matchCodigo) codigoMeetArquivo = matchCodigo[1].toLowerCase();
+
+  var palavrasIgnorar = [
+    "break", "almoço", "almoco", "interno", "interna",
+    "stand up", "standup", "webinar", "papo de produto",
+    "1:1", "daily", "weekly", "férias", "ferias", "folga", "bloqueio",
+    "foco", "pessoal", "médico", "medico", "dentista"
+  ];
+
+  var melhorEvento = null;
+  var melhorPontuacao = -999999;
+
+  for (var i = 0; i < eventos.length; i++) {
+    var ev = eventos[i];
+    if (ev.isAllDayEvent()) continue;
+
+    var inicio = ev.getStartTime().getTime();
+    var fim = ev.getEndTime().getTime();
+    var criadoEm = dataCriacao.getTime();
+
+    if (criadoEm < (inicio - 20 * 60 * 1000) || criadoEm > (fim + 20 * 60 * 1000)) {
+      continue;
+    }
+
+    var pontuacao = 0;
+    var textoEvento = ((ev.getLocation() || "") + " " + (ev.getDescription() || "")).toLowerCase();
+    if (codigoMeetArquivo && textoEvento.indexOf(codigoMeetArquivo) !== -1) {
+      pontuacao += 1000;
+    }
+
+    var diffMinutos = Math.abs(criadoEm - inicio) / 60000;
+    pontuacao -= diffMinutos;
+
+    if (pontuacao > melhorPontuacao) {
+      melhorPontuacao = pontuacao;
+      melhorEvento = ev;
+    }
+  }
+
+  if (!melhorEvento) return resultado;
+
+  var tituloEvento = melhorEvento.getTitle() || "";
+  var tituloLower = tituloEvento.toLowerCase();
+  if (palavrasIgnorar.some(function(p) { return tituloLower.indexOf(p) !== -1; })) {
+    resultado.ignorar = true;
+    return resultado;
+  }
+
+  resultado.cliente = (typeof limparTituloParaCliente === "function")
+    ? limparTituloParaCliente(tituloEvento)
+    : extrairClienteDaGravacao(tituloEvento);
+
+  return resultado;
+}
+
+function extrairClienteDaGravacao(titulo) {
+  var texto = titulo || "";
+  texto = texto.replace(/\.[a-z0-9]{2,4}$/i, "");
+  texto = texto.replace(/\s*-\s*\d{4}[\/\-]\d{2}[\/\-]\d{2}.*$/i, "");
+  texto = texto.replace(/\s*\(\d{4}[\/\-]\d{2}[\/\-]\d{2}.*$/i, "");
+  texto = texto.replace(/\s*-\s*(Recording|Grava[çc][ãa]o)$/i, "");
+  texto = texto.replace(/^(R\d+|WhatsApp|Radar|Implanta[çc][ãa]o|Reuni[ãa]o)\s*[-–:]?\s*/i, "");
+  texto = texto.replace(/^(.+)\s+e\s+[^\-–|/]+$/i, "$1");
+  return texto.trim();
+}
+
+function resetarMemoriaGravacoes() {
+  var props = PropertiesService.getScriptProperties();
+  props.deleteProperty("GRAVACOES_ENVIADAS_WPP");
+  var fila = JSON.parse(props.getProperty("FILA_CONFIRMACOES_WPP") || "[]");
+  fila = fila.filter(function(item) { return item && item.id && item.empresa && item.tipo !== "GRAVACAO"; });
+  props.setProperty("FILA_CONFIRMACOES_WPP", JSON.stringify(fila));
+  Logger.log("🧹 Memória de gravações limpa! Agora pode rodar verificarGravacoesParaWpp.");
+}
+
+function diagnosticoGravacoesWpp() {
+  var props = PropertiesService.getScriptProperties();
+  var fila = JSON.parse(props.getProperty("FILA_CONFIRMACOES_WPP") || "[]");
+  Logger.log("📦 ITENS NA FILA AGORA (" + fila.length + "): " + JSON.stringify(fila));
+
+  var quatroDiasAtras = new Date();
+  quatroDiasAtras.setDate(quatroDiasAtras.getDate() - 4);
+  var dataFormatada = quatroDiasAtras.toISOString().split("T")[0];
+  var analista = (typeof CONFIG_USUARIO !== "undefined" && CONFIG_USUARIO.nomeAnalista)
+    ? CONFIG_USUARIO.nomeAnalista.replace(/'/g, "\\'")
+    : "";
+
+  var vistos = {};
+  var queries = [
+    "mimeType contains 'video/' and 'me' in owners and modifiedDate > '" + dataFormatada + "' and trashed = false"
+  ];
+  if (analista) {
+    queries.push("mimeType contains 'video/' and title contains '" + analista + "' and modifiedDate > '" + dataFormatada + "' and trashed = false");
+  }
+
+  for (var q = 0; q < queries.length; q++) {
+    var arqs = DriveApp.searchFiles(queries[q]);
+    while (arqs.hasNext()) {
+      var a = arqs.next();
+      if (vistos[a.getId()]) continue;
+      vistos[a.getId()] = true;
+
+      var nomeLimpo = (typeof limparTituloParaCliente === "function") ? limparTituloParaCliente(a.getName()) : a.getName();
+      var clienteFinal = ehNomeGenericoMeet(nomeLimpo)
+        ? descobrirClientePelaAgenda(a.getDateCreated(), a.getName()).cliente
+        : nomeLimpo;
+      var grupoFinal = (typeof resolverNomeGrupoWpp === "function") ? resolverNomeGrupoWpp(clienteFinal) : clienteFinal;
+
+      Logger.log("🎥 VÍDEO: '" + a.getName() + "' (criado " + Utilities.formatDate(a.getDateCreated(), "America/Sao_Paulo", "dd/MM HH:mm") + ") -> Grupo WPP: '" + grupoFinal + "'");
+    }
+  }
+}
+
+function limparApenasFilaPendente() {
+  var props = PropertiesService.getScriptProperties();
+
+  // 1. Esvazia a fila pendente mantendo o histórico recente de gravações
+  props.setProperty("FILA_CONFIRMACOES_WPP", "[]");
+
+  // 2. Marca reuniões imediatas como já processadas para evitar envio duplicado
+  var agora = new Date();
+  var daqui30Min = new Date(agora.getTime() + 30 * 60 * 1000);
+  var eventosProximos = CalendarApp.getDefaultCalendar().getEvents(agora, daqui30Min);
+  var idsProcessados = JSON.parse(props.getProperty("IDS_REUNIOES_WPP") || "[]");
+
+  for (var i = 0; i < eventosProximos.length; i++) {
+    var ev = eventosProximos[i];
+    if (ev.isAllDayEvent()) continue;
+    var chave = ev.getId() + "_" + ev.getStartTime().getTime();
+    if (idsProcessados.indexOf(chave) === -1) {
+      idsProcessados.push(chave);
+    }
+  }
+
+  props.setProperty("IDS_REUNIOES_WPP", JSON.stringify(idsProcessados));
+  Logger.log("✅ Fila limpa e histórico recente preservado.");
+}
